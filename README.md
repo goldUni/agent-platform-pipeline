@@ -202,6 +202,23 @@ make sync                  # Sync deps from lockfile
 uv run pytest agent/evals/ -v
 ```
 
+### Releases
+
+This project uses [Semantic Versioning](https://semver.org/) with tag-based releases via GitHub Actions.
+
+Pushing a `v*` tag triggers the release workflow which validates the project, verifies the tag matches `pyproject.toml`, auto-generates release notes from commits, and creates a GitHub Release. Tags containing `-rc`, `-beta`, or `-alpha` are marked as pre-releases.
+
+```bash
+make version              # Show current version
+make release-patch        # Bump patch (0.1.0 -> 0.1.1)
+make release-minor        # Bump minor (0.1.0 -> 0.2.0)
+make release-major        # Bump major (0.1.0 -> 1.0.0)
+make release V=2.0.0      # Set exact version
+git push origin main --tags  # Push to trigger the release workflow
+```
+
+All changes are tracked in [CHANGELOG.md](CHANGELOG.md).
+
 ### Project Structure Conventions
 
 - **Agent logic** goes in `orchestrator.py` — must be cloud-agnostic (no AWS/GCP/Azure imports)

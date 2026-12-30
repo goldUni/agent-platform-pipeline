@@ -1,4 +1,4 @@
-.PHONY: help setup install sync lock validate validate-terraform validate-python validate-yaml
+.PHONY: help setup install sync lock validate validate-terraform validate-python validate-yaml release release-patch release-minor release-major
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -62,3 +62,35 @@ validate-yaml: ## Validate all agent.yaml files
 	@find . -name "agent.yaml" -not -path "./.venv/*" | while read f; do \
 		uv run python -c "import yaml; yaml.safe_load(open('$$f'))" && echo "  OK $$f"; \
 	done
+
+# ---------------------------------------------------------------------------
+# Release
+# ---------------------------------------------------------------------------
+
+CURRENT_VERSION := $(shell uv run python -c "import re; print(re.search(r'version\s*=\s*\"(.+?)\"', open('pyproject.toml').read()).group(1))")
+
+version: ## Show current version
+	@echo "$(CURRENT_VERSION)"
+
+release: ## Create a release tag and push (usage: make release V=x.y.z)
+	@if [ -z "$(V)" ]; then echo "Error: V is required. Usage: make release V=1.0.0"; exit 1; fi
+	@echo "Creating release v$(V)..."
+	@sed -i.bak 's/^version = ".*"/version = "$(V)"/' pyproject.toml && rm -f pyproject.toml.bak
+	@git add pyproject.toml
+	@git commit -m "chore: bump version to $(V)"
+	@git tag -a "v$(V)" -m "Release v$(V)"
+	@echo ""
+	@echo "Release v$(V) tagged. Push with:"
+	@echo "  git push origin main --tags"
+
+release-patch: ## Bump patch version and tag (0.1.0 -> 0.1.1)
+	@NEW=$$(uv run python -c "v='$(CURRENT_VERSION)'.split('.');v[2]=str(int(v[2])+1);print('.'.join(v))") && \
+	$(MAKE) release V=$$NEW
+
+release-minor: ## Bump minor version and tag (0.1.0 -> 0.2.0)
+	@NEW=$$(uv run python -c "v='$(CURRENT_VERSION)'.split('.');v[1]=str(int(v[1])+1);v[2]='0';print('.'.join(v))") && \
+	$(MAKE) release V=$$NEW
+
+release-major: ## Bump major version and tag (0.1.0 -> 1.0.0)
+	@NEW=$$(uv run python -c "v='$(CURRENT_VERSION)'.split('.');v[0]=str(int(v[0])+1);v[1]='0';v[2]='0';print('.'.join(v))") && \
+	$(MAKE) release V=$$NEW
