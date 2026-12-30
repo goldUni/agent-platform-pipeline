@@ -68,11 +68,14 @@ jobs:
 
       - name: Validate agent.yaml files
         run: |
-          uv pip install --system pyyaml
-          find . -name "agent.yaml" | while read f; do
-            echo "Checking $f"
-            python -c "import yaml; yaml.safe_load(open('$f'))"
-          done
+          uv run python -c "
+          import yaml, glob, sys
+          files = glob.glob('**/agent.yaml', recursive=True)
+          for f in files:
+              print(f'Checking {f}')
+              yaml.safe_load(open(f))
+          print(f'Validated {len(files)} file(s)')
+          "
 
   validate-dockerfile:
     name: Validate Dockerfile
