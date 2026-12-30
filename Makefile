@@ -76,9 +76,9 @@ release: ## Create a release tag and push (usage: make release V=x.y.z)
 	@if [ -z "$(V)" ]; then echo "Error: V is required. Usage: make release V=1.0.0"; exit 1; fi
 	@echo "Creating release v$(V)..."
 	@sed -i.bak 's/^version = ".*"/version = "$(V)"/' pyproject.toml && rm -f pyproject.toml.bak
-	@git add pyproject.toml
-	@git commit -m "chore: bump version to $(V)"
-	@git tag -a "v$(V)" -m "Release v$(V)"
+	@git add pyproject.toml uv.lock 2>/dev/null || true
+	@git diff --cached --quiet && echo "Version already at $(V), skipping commit." || git commit -m "chore: bump version to $(V)"
+	@git tag -a "v$(V)" -m "Release v$(V)" 2>/dev/null || (echo "Tag v$(V) already exists. Delete it first with: git tag -d v$(V)" && exit 1)
 	@echo ""
 	@echo "Release v$(V) tagged. Push with:"
 	@echo "  git push origin main --tags"

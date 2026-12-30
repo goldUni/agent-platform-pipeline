@@ -34,3 +34,6 @@ credentials.json
 # Local-only project intelligence
 CLAUDE.md
 .claude/
+
+# History directory
+.history/
