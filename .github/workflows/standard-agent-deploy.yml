@@ -1,0 +1,228 @@
+name: Standard Agent Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Deployment environment: dev, pr, pr-close, or prod"
+        required: true
+        type: string
+      pr_number:
+        description: "Pull request number (required for pr/pr-close environments)"
+        required: false
+        type: string
+        default: ""
+      platform_ref:
+        description: "Git ref of the agent-platform-pipeline repo to use"
+        required: false
+        type: string
+        default: "main"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  TF_STATE_BUCKET: agent-platform-tfstate
+  TF_LOCK_TABLE: agent-platform-tfstate-lock
+  AWS_REGION: us-east-1
+
+jobs:
+  # =========================================================================
+  # Step 1: Parse agent.yaml manifest
+  # =========================================================================
+  parse-manifest:
+    name: Parse Manifest
+    runs-on: ubuntu-latest
+    outputs:
+      agent_name: ${{ steps.parse.outputs.agent_name }}
+      cloud: ${{ steps.parse.outputs.cloud }}
+      framework: ${{ steps.parse.outputs.framework }}
+      entrypoint: ${{ steps.parse.outputs.entrypoint }}
+      memory_ttl_days: ${{ steps.parse.outputs.memory_ttl_days }}
+      eval_threshold: ${{ steps.parse.outputs.eval_threshold }}
+      runtime_name: ${{ steps.parse.outputs.runtime_name }}
+    steps:
+      - name: Checkout calling repo
+        uses: actions/checkout@v4
+
+      - name: Parse agent.yaml
+        id: parse
+        run: |
+          if [ ! -f agent.yaml ]; then
+            echo "::error::agent.yaml not found in repository root"
+            exit 1
+          fi
+
+          # Parse YAML fields using Python (available on ubuntu-latest)
+          python3 - <<'PYEOF'
+          import yaml, os
+
+          with open("agent.yaml") as f:
+              config = yaml.safe_load(f)
+
+          required = ["name", "cloud", "framework", "entrypoint", "memory_ttl_days", "eval_threshold"]
+          for field in required:
+              if field not in config:
+                  raise SystemExit(f"::error::Missing required field '{field}' in agent.yaml")
+
+          env = "${{ inputs.environment }}"
+          pr  = "${{ inputs.pr_number }}"
+          name = config["name"]
+
+          if env in ("pr", "pr-close") and pr:
+              runtime_name = f"{name}_pr_{pr}"
+          else:
+              runtime_name = f"{name}_{env}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"agent_name={name}\n")
+              out.write(f"cloud={config['cloud']}\n")
+              out.write(f"framework={config['framework']}\n")
+              out.write(f"entrypoint={config['entrypoint']}\n")
+              out.write(f"memory_ttl_days={config['memory_ttl_days']}\n")
+              out.write(f"eval_threshold={config['eval_threshold']}\n")
+              out.write(f"runtime_name={runtime_name}\n")
+          PYEOF
+
+  # =========================================================================
+  # Step 2: Quality Gate - Pytest + Strands Evals
+  # =========================================================================
+  quality-gate:
+    name: Quality Gate
+    runs-on: ubuntu-latest
+    needs: parse-manifest
+    steps:
+      - name: Checkout calling repo
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv pip install --system ./agent[dev]
+
+      - name: Run pytest + Strands Evals
+        run: |
+          uv run pytest agent/evals/ -v --tb=short \
+            --eval-threshold=${{ needs.parse-manifest.outputs.eval_threshold }} \
+            2>&1 | tee eval_results.txt
+
+          # Fail if pytest exit code is non-zero
+          exit ${PIPESTATUS[0]}
+
+  # =========================================================================
+  # Step 3: Build & Deploy (skipped on pr-close)
+  # =========================================================================
+  build-deploy:
+    name: Build & Deploy
+    runs-on: ubuntu-latest
+    needs: [parse-manifest, quality-gate]
+    if: inputs.environment != 'pr-close'
+    steps:
+      - name: Checkout calling repo
+        uses: actions/checkout@v4
+
+      - name: Checkout platform library
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/agent-platform-pipeline
+          ref: ${{ inputs.platform_ref }}
+          path: _platform
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Prepare build context
+        run: |
+          cp _platform/templates/Dockerfile.agent ./Dockerfile
+          cp _platform/templates/entrypoint_wrapper.py ./entrypoint_wrapper.py
+
+      - name: Build & push Docker image (linux/arm64)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ needs.parse-manifest.outputs.agent_name }}/${{ inputs.environment }}:${{ github.sha }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.0"
+
+      - name: Terraform Init
+        working-directory: _platform/terraform/modules/aws-agentcore
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ needs.parse-manifest.outputs.agent_name }}/${{ inputs.environment }}.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ env.TF_LOCK_TABLE }}"
+
+      - name: Terraform Apply
+        working-directory: _platform/terraform/modules/aws-agentcore
+        run: |
+          terraform apply -auto-approve \
+            -var="agent_name=${{ needs.parse-manifest.outputs.agent_name }}" \
+            -var="environment=${{ inputs.environment }}${{ inputs.pr_number != '' && format('_pr_{0}', inputs.pr_number) || '' }}" \
+            -var="image_uri=${{ steps.ecr-login.outputs.registry }}/${{ needs.parse-manifest.outputs.agent_name }}/${{ inputs.environment }}:${{ github.sha }}" \
+            -var="memory_ttl_days=${{ needs.parse-manifest.outputs.memory_ttl_days }}" \
+            -var="is_pr_environment=${{ inputs.environment == 'pr' && 'true' || 'false' }}"
+
+  # =========================================================================
+  # Step 4: PR Cleanup (terraform destroy on pr-close)
+  # =========================================================================
+  pr-cleanup:
+    name: PR Cleanup
+    runs-on: ubuntu-latest
+    needs: parse-manifest
+    if: inputs.environment == 'pr-close' && inputs.pr_number != ''
+    steps:
+      - name: Checkout platform library
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/agent-platform-pipeline
+          ref: ${{ inputs.platform_ref }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.0"
+
+      - name: Terraform Init
+        working-directory: terraform/modules/aws-agentcore
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ needs.parse-manifest.outputs.agent_name }}/pr.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ env.TF_LOCK_TABLE }}"
+
+      - name: Terraform Destroy
+        working-directory: terraform/modules/aws-agentcore
+        run: |
+          terraform destroy -auto-approve \
+            -var="agent_name=${{ needs.parse-manifest.outputs.agent_name }}" \
+            -var="environment=pr_${{ inputs.pr_number }}" \
+            -var="image_uri=placeholder" \
+            -var="memory_ttl_days=${{ needs.parse-manifest.outputs.memory_ttl_days }}" \
+            -var="is_pr_environment=true"

@@ -1,0 +1,20 @@
+FROM --platform=linux/arm64 python:3.12-slim
+
+WORKDIR /app
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+# Install dependencies (cached layer)
+COPY agent/pyproject.toml agent/uv.lock* ./agent/
+RUN uv pip install --system --no-cache ./agent
+
+# Copy platform wrapper
+COPY entrypoint_wrapper.py ./entrypoint_wrapper.py
+
+# Copy application code
+COPY agent/ ./agent/
+COPY agent.yaml ./agent.yaml
+
+EXPOSE 8080
+
+CMD ["python", "entrypoint_wrapper.py"]

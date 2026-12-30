@@ -1,0 +1,7 @@
+name: starter_agent
+cloud: aws
+framework: strands
+entrypoint: agent.src.orchestrator:handler
+memory_ttl_days: 30
+eval_threshold: 0.8
+mode: multi
